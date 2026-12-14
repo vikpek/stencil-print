@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
 <title>Stencil Print</title>
-<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="style.css?v=261214-2020">
 </head>
 <body>
 <header>
@@ -32,6 +32,7 @@
 <dialog id="settings">
   <form method="dialog" class="dlg-head">
     <strong>Printer</strong>
+    <span class="hint" id="version"></span>
     <button class="btn">Close</button>
   </form>
   <p id="unsupported" class="warn" hidden>
@@ -110,6 +111,6 @@
   </div>
 </dialog>
 
-<script type="module" src="app.js"></script>
+<script type="module" src="app.js?v=261214-2020"></script>
 </body>
 </html>

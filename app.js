@@ -1,7 +1,8 @@
-import { FILTERS, filterById, defaultParams, process } from './filters.js';
-import { Printer, buildJob, testPattern, describe } from './printer.js';
-import { store, newId } from './store.js';
+import { FILTERS, filterById, defaultParams, process } from './filters.js?v=261214-2020';
+import { Printer, buildJob, testPattern, describe } from './printer.js?v=261214-2020';
+import { store, newId } from './store.js?v=261214-2020';
 
+const VERSION = '261214-2020'; // set by stamp.py
 const $ = id => document.getElementById(id);
 const DPMM = 8;                         // 203 dpi ≈ 8 dots per mm
 const PAGE_H = Math.round(297 * DPMM);  // A4 length
@@ -467,7 +468,8 @@ function buildPanel() {
     el.innerHTML = `<p class="hint">${items.length
       ? 'Tap a design to select it.'
       : 'Add an image to start. Drag to move it, use the corner dots to resize and the blue dot to rotate. On a touch screen, two fingers resize and rotate.'}</p>
-      <p class="hint">Page: A4, ${(pageW() / DPMM / 10).toFixed(1)} × 29.7 cm</p>`;
+      <p class="hint">Page: A4, ${(pageW() / DPMM / 10).toFixed(1)} × 29.7 cm</p>
+      <p class="hint">Version ${VERSION}</p>`;
     return;
   }
   const it = sel, d = it.d, f = filterById(d.filter), n = copiesOf(d);
@@ -761,6 +763,8 @@ document.querySelectorAll('[data-s]').forEach(inp => {
 $('copyLog').onclick = () => navigator.clipboard?.writeText($('log').textContent);
 $('clearLog').onclick = () => { $('log').textContent = ''; };
 if (!printer.supported) $('unsupported').hidden = false;
+$('version').textContent = `Version ${VERSION}`;
+log(`Stencil Print version ${VERSION} · ${navigator.userAgent}`);
 
 // ---------- image import ----------
 $('file').onchange = async e => {
