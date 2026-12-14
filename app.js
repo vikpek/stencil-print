@@ -22,23 +22,27 @@ function say(text, isError = false) {
   if (text) log(text);
 }
 
-// ---------- items on the page ----------
-// item: { img, filter, params: {filterId: {...}}, invert, flip, thick, x, y (centre, dots), s (scale), rot (rad), proc }
+// ---------- designs and items ----------
+// design: { img, crop, filter, params: {filterId: {...}}, invert, thick, proc }  – shared by all copies
+// item:   { d: design, flip, x, y (centre, dots), s (dots per source pixel), rot (rad) }
 let items = [], sel = null;
 
-const itemW = it => it.proc.canvas.width * it.s;
-const itemH = it => it.proc.canvas.height * it.s;
+const drawScale = it => it.s / it.d.proc.k;
+const itemW = it => it.d.proc.canvas.width * drawScale(it);
+const itemH = it => it.d.proc.canvas.height * drawScale(it);
+const copiesOf = d => items.filter(it => it.d === d).length;
 
-function reprocess(it) {
-  it.params[it.filter] ??= defaultParams(filterById(it.filter));
-  it.proc = process(it.img, it.filter, it.params[it.filter], { invert: it.invert, thick: it.thick });
+function reprocess(d) {
+  d.params[d.filter] ??= defaultParams(filterById(d.filter));
+  d.proc = process(d.img, d.filter, d.params[d.filter], { invert: d.invert, thick: d.thick, crop: d.crop });
 }
 
 function addImage(img) {
-  const it = { img, filter: 'sketch', params: {}, invert: false, flip: false, thick: 0, x: 0, y: 0, s: 1, rot: 0, proc: null };
-  reprocess(it);
-  const pw = pageW();
-  it.s = Math.min((pw * 0.5) / it.proc.canvas.width, (PAGE_H * 0.4) / it.proc.canvas.height);
+  const d = { img, crop: null, filter: 'sketch', params: {}, invert: false, thick: 0, proc: null };
+  reprocess(d);
+  const it = { d, flip: false, x: 0, y: 0, s: 1, rot: 0 };
+  const pw = pageW(), c = d.proc.canvas;
+  it.s = Math.min((pw * 0.5) / c.width, (PAGE_H * 0.4) / c.height) * d.proc.k;
   const n = items.length;
   it.x = pw / 2 + (n % 3 - 1) * 60 * (n ? 1 : 0);
   it.y = Math.min(PAGE_H - itemH(it) / 2, itemH(it) / 2 + 60 + n * 60);
@@ -46,10 +50,16 @@ function addImage(img) {
   select(it);
 }
 
+// A copy shares its design: style and crop changes show up on every copy.
 function duplicate(it) {
-  const copy = { ...it, params: structuredClone(it.params), x: it.x + 70, y: it.y + 70 };
+  const copy = { ...it, x: it.x + 70, y: it.y + 70 };
   items.push(copy);
   select(copy);
+}
+
+function makeIndependent(it) {
+  it.d = { ...it.d, params: structuredClone(it.d.params), crop: it.d.crop && { ...it.d.crop } };
+  buildPanel();
 }
 
 function select(it) {
@@ -77,14 +87,15 @@ function layout() {
 function placeItem(g, it) {
   g.translate(it.x, it.y);
   g.rotate(it.rot);
-  g.scale(it.s * (it.flip ? -1 : 1), it.s);
+  const sc = drawScale(it);
+  g.scale(sc * (it.flip ? -1 : 1), sc);
 }
 
 function drawItems(g, list) {
   for (const it of list) {
     g.save();
     placeItem(g, it);
-    g.drawImage(it.proc.canvas, -it.proc.canvas.width / 2, -it.proc.canvas.height / 2);
+    g.drawImage(it.d.proc.canvas, -it.d.proc.canvas.width / 2, -it.d.proc.canvas.height / 2);
     g.restore();
   }
 }
@@ -141,7 +152,10 @@ const snapRot = a => {
   const q = Math.PI / 2, near = Math.round(a / q) * q;
   return Math.abs(a - near) < 0.035 ? near : a;
 };
-const clampScale = (it, s) => Math.max(40 / it.proc.canvas.width, Math.min(s, (pageW() * 3) / it.proc.canvas.width));
+const clampScale = (it, s) => {
+  const perDot = it.d.proc.k / it.d.proc.canvas.width; // scale that makes the design 1 dot wide
+  return Math.max(40 * perDot, Math.min(s, pageW() * 3 * perDot));
+};
 
 const ptrs = new Map();
 let gesture = null;
@@ -215,10 +229,8 @@ function syncGeometry() {
 let procTimer = 0;
 function scheduleReprocess() {
   clearTimeout(procTimer);
-  procTimer = setTimeout(() => { if (sel) { reprocessShared(sel); draw(); } }, 30);
+  procTimer = setTimeout(() => { if (sel) { reprocess(sel.d); draw(); } }, 30);
 }
-// Copies made with Duplicate share the processed image until one of them is changed.
-function reprocessShared(it) { reprocess(it); }
 
 function buildPanel() {
   const el = $('panel');
@@ -229,18 +241,23 @@ function buildPanel() {
       <p class="hint">Page: A4, ${(pageW() / DPMM / 10).toFixed(1)} × 29.7 cm</p>`;
     return;
   }
-  const it = sel, f = filterById(it.filter);
-  it.params[it.filter] ??= defaultParams(f);
-  const p = it.params[it.filter];
+  const it = sel, d = it.d, f = filterById(d.filter), n = copiesOf(d);
+  d.params[d.filter] ??= defaultParams(f);
+  const p = d.params[d.filter];
   el.innerHTML = `
     <h3>Stencil style</h3>
-    <label><select id="fStyle">${FILTERS.map(x => `<option value="${x.id}"${x.id === it.filter ? ' selected' : ''}>${x.name}</option>`).join('')}</select></label>
+    <label><select id="fStyle">${FILTERS.map(x => `<option value="${x.id}"${x.id === d.filter ? ' selected' : ''}>${x.name}</option>`).join('')}</select></label>
     ${f.params.map(q => `<label><span>${q.label} <span class="val" id="v_${q.key}">${fmt(p[q.key], q.step)}</span></span>
       <input type="range" data-p="${q.key}" min="${q.min}" max="${q.max}" step="${q.step}" value="${p[q.key]}"></label>`).join('')}
-    ${f.photo ? '' : `<label><span>Line thickness <span class="val" id="v_thick">${it.thick}</span></span>
-      <input type="range" id="fThick" min="-3" max="5" step="1" value="${it.thick}"></label>`}
-    <label class="check"><input type="checkbox" id="fInvert"${it.invert ? ' checked' : ''}> Invert black and white</label>
-    <button class="btn small" id="fReset">Reset style</button>
+    ${f.photo ? '' : `<label><span>Line thickness <span class="val" id="v_thick">${d.thick}</span></span>
+      <input type="range" id="fThick" min="-3" max="5" step="1" value="${d.thick}"></label>`}
+    <label class="check"><input type="checkbox" id="fInvert"${d.invert ? ' checked' : ''}> Invert black and white</label>
+    <div class="btns">
+      <button class="btn" id="bCrop">Crop…</button>
+      <button class="btn" id="fReset">Reset style</button>
+    </div>
+    ${n > 1 ? `<p class="hint linked">Style and crop apply to all ${n} copies.
+      <button class="btn small" id="bUnlink">Make this one independent</button></p>` : ''}
     <h3>Size and position</h3>
     <div class="two">
       <label>Width (cm)<input type="number" id="gW" step="0.1" min="0.5" inputmode="decimal"></label>
@@ -257,19 +274,21 @@ function buildPanel() {
     </div>`;
   syncGeometry();
 
-  $('fStyle').onchange = e => { it.filter = e.target.value; reprocess(it); buildPanel(); draw(); };
+  $('fStyle').onchange = e => { d.filter = e.target.value; reprocess(d); buildPanel(); draw(); };
   el.querySelectorAll('[data-p]').forEach(inp => inp.oninput = () => {
     const q = f.params.find(x => x.key === inp.dataset.p);
     p[q.key] = +inp.value;
     $('v_' + q.key).textContent = fmt(inp.value, q.step);
     scheduleReprocess();
   });
-  if ($('fThick')) $('fThick').oninput = e => { it.thick = +e.target.value; $('v_thick').textContent = it.thick; scheduleReprocess(); };
-  $('fInvert').onchange = e => { it.invert = e.target.checked; reprocess(it); draw(); };
-  $('fReset').onclick = () => { it.params[it.filter] = defaultParams(f); it.thick = 0; it.invert = false; reprocess(it); buildPanel(); draw(); };
+  if ($('fThick')) $('fThick').oninput = e => { d.thick = +e.target.value; $('v_thick').textContent = d.thick; scheduleReprocess(); };
+  $('fInvert').onchange = e => { d.invert = e.target.checked; reprocess(d); draw(); };
+  $('fReset').onclick = () => { d.params[d.filter] = defaultParams(f); d.thick = 0; d.invert = false; reprocess(d); buildPanel(); draw(); };
+  $('bCrop').onclick = () => openCrop(d);
+  if ($('bUnlink')) $('bUnlink').onclick = () => makeIndependent(it);
   $('gW').onchange = e => {
     const cm = parseFloat(e.target.value);
-    if (cm > 0) it.s = clampScale(it, cm * 10 * DPMM / it.proc.canvas.width);
+    if (cm > 0) it.s = clampScale(it, cm * 10 * DPMM * d.proc.k / d.proc.canvas.width);
     syncGeometry(); draw();
   };
   $('gR').onchange = e => { it.rot = (parseFloat(e.target.value) || 0) * Math.PI / 180; syncGeometry(); draw(); };
@@ -280,6 +299,85 @@ function buildPanel() {
   $('bCenter').onclick = () => { it.x = pageW() / 2; draw(); };
   $('bDel').onclick = () => { items = items.filter(x => x !== it); select(null); };
 }
+
+// ---------- crop dialog ----------
+// Works on the original photo, in source pixels. Drag a corner to resize, inside to move, outside to draw a new box.
+const cropCv = $('cropCanvas'), cropCtx = cropCv.getContext('2d');
+let crop = null; // { d, iw, ih, r: {x, y, w, h}, k (CSS px per source px), drag }
+
+function openCrop(d) {
+  const iw = d.img.naturalWidth, ih = d.img.naturalHeight;
+  crop = { d, iw, ih, r: d.crop ? { ...d.crop } : { x: 0, y: 0, w: iw, h: ih }, k: 1, drag: null };
+  $('cropDlg').showModal();
+  const k = Math.min((window.innerWidth * 0.94 - 40) / iw, (window.innerHeight * 0.9 - 130) / ih);
+  const cssW = Math.max(60, Math.floor(iw * k)), cssH = Math.max(60, Math.floor(ih * k));
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  cropCv.style.width = cssW + 'px'; cropCv.style.height = cssH + 'px';
+  cropCv.width = Math.round(cssW * dpr); cropCv.height = Math.round(cssH * dpr);
+  crop.k = cssW / iw;
+  drawCrop();
+}
+
+function drawCrop() {
+  const { d, iw, ih, r, k } = crop, g = cropCtx, v = cropCv.width / iw;
+  g.setTransform(v, 0, 0, v, 0, 0);
+  g.drawImage(d.img, 0, 0, iw, ih);
+  g.fillStyle = '#000a';
+  g.beginPath(); g.rect(0, 0, iw, ih); g.rect(r.x, r.y, r.w, r.h); g.fill('evenodd');
+  g.strokeStyle = '#3b82f6'; g.lineWidth = 2 / k;
+  g.strokeRect(r.x, r.y, r.w, r.h);
+  g.fillStyle = '#fff';
+  for (const [x, y] of cropCorners(r)) { g.beginPath(); g.arc(x, y, 8 / k, 0, 7); g.fill(); g.stroke(); }
+  $('cropInfo').textContent = `${Math.round(r.w)} × ${Math.round(r.h)} px`;
+}
+
+const cropCorners = r => [[r.x, r.y], [r.x + r.w, r.y], [r.x + r.w, r.y + r.h], [r.x, r.y + r.h]];
+const cropPoint = e => {
+  const b = cropCv.getBoundingClientRect(), cl = (v, max) => Math.max(0, Math.min(max, v));
+  return { x: cl((e.clientX - b.left) / b.width * crop.iw, crop.iw), y: cl((e.clientY - b.top) / b.height * crop.ih, crop.ih) };
+};
+
+cropCv.addEventListener('pointerdown', e => {
+  if (!crop || crop.drag) return;
+  cropCv.setPointerCapture(e.pointerId);
+  const p = cropPoint(e), r = crop.r, corners = cropCorners(r);
+  const i = corners.findIndex(([x, y]) => Math.hypot(p.x - x, p.y - y) < 24 / crop.k);
+  if (i >= 0) { const [ax, ay] = corners[(i + 2) % 4]; crop.drag = { id: e.pointerId, mode: 'corner', ax, ay }; }
+  else if (p.x > r.x && p.x < r.x + r.w && p.y > r.y && p.y < r.y + r.h) crop.drag = { id: e.pointerId, mode: 'move', ox: p.x - r.x, oy: p.y - r.y };
+  else crop.drag = { id: e.pointerId, mode: 'corner', ax: p.x, ay: p.y };
+});
+cropCv.addEventListener('pointermove', e => {
+  const g = crop?.drag;
+  if (!g || g.id !== e.pointerId) return;
+  const p = cropPoint(e), r = crop.r;
+  if (g.mode === 'move') {
+    r.x = Math.max(0, Math.min(crop.iw - r.w, p.x - g.ox));
+    r.y = Math.max(0, Math.min(crop.ih - r.h, p.y - g.oy));
+  } else {
+    crop.r = { x: Math.min(g.ax, p.x), y: Math.min(g.ay, p.y), w: Math.abs(p.x - g.ax), h: Math.abs(p.y - g.ay) };
+  }
+  drawCrop();
+});
+const endCrop = e => {
+  if (!crop?.drag || crop.drag.id !== e.pointerId) return;
+  crop.drag = null;
+  if (crop.r.w < 12 || crop.r.h < 12) crop.r = { x: 0, y: 0, w: crop.iw, h: crop.ih }; // a tap, not a box
+  drawCrop();
+};
+cropCv.addEventListener('pointerup', endCrop);
+cropCv.addEventListener('pointercancel', endCrop);
+
+$('cropReset').onclick = () => { crop.r = { x: 0, y: 0, w: crop.iw, h: crop.ih }; drawCrop(); };
+$('cropCancel').onclick = () => $('cropDlg').close();
+$('cropApply').onclick = () => {
+  const { d, iw, ih } = crop;
+  const r = { x: Math.round(crop.r.x), y: Math.round(crop.r.y), w: Math.round(crop.r.w), h: Math.round(crop.r.h) };
+  d.crop = (r.w >= iw && r.h >= ih) ? null : r;
+  reprocess(d);
+  $('cropDlg').close();
+  syncGeometry();
+  draw();
+};
 
 // ---------- page → 1-bit raster ----------
 // Stencil designs are cut to pure black/white; "Original" designs are dithered.
@@ -295,12 +393,12 @@ function renderPage() {
 
   // mask of pixels whose topmost content is a photo (those get dithered)
   let photoMask = null;
-  if (items.some(it => it.proc.kind === 'photo')) {
+  if (items.some(it => it.d.proc.kind === 'photo')) {
     const m = document.createElement('canvas');
     m.width = w; m.height = h;
     const mg = m.getContext('2d', { willReadFrequently: true });
     for (const it of items) {
-      mg.globalCompositeOperation = it.proc.kind === 'photo' ? 'source-over' : 'destination-out';
+      mg.globalCompositeOperation = it.d.proc.kind === 'photo' ? 'source-over' : 'destination-out';
       drawItems(mg, [it]);
     }
     photoMask = mg.getImageData(0, 0, w, h).data;

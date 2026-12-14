@@ -95,15 +95,17 @@ function invertBin(bin) {
   return out;
 }
 
-// img: anything drawImage accepts. Returns { canvas, kind }.
-export function process(img, filterId, p, { invert = false, thick = 0 } = {}) {
-  const sw = img.naturalWidth ?? img.width, sh = img.naturalHeight ?? img.height;
+// img: anything drawImage accepts. crop: {x, y, w, h} in source pixels.
+// Returns { canvas, kind, k } where k = canvas pixels per source pixel.
+export function process(img, filterId, p, { invert = false, thick = 0, crop = null } = {}) {
+  const cx = crop?.x ?? 0, cy = crop?.y ?? 0;
+  const sw = crop?.w ?? img.naturalWidth ?? img.width, sh = crop?.h ?? img.naturalHeight ?? img.height;
   const k = Math.min(1, MAX_SIDE / Math.max(sw, sh));
   const w = Math.max(1, Math.round(sw * k)), h = Math.max(1, Math.round(sh * k));
   const canvas = document.createElement('canvas');
   canvas.width = w; canvas.height = h;
   const g = canvas.getContext('2d', { willReadFrequently: true });
-  g.drawImage(img, 0, 0, w, h);
+  g.drawImage(img, cx, cy, sw, sh, 0, 0, w, h);
   const image = g.getImageData(0, 0, w, h), d = image.data, n = w * h;
 
   const lum = new Float32Array(n);
@@ -120,7 +122,7 @@ export function process(img, filterId, p, { invert = false, thick = 0 } = {}) {
       d[i * 4] = d[i * 4 + 1] = d[i * 4 + 2] = Math.max(0, Math.min(255, v));
     }
     g.putImageData(image, 0, 0);
-    return { canvas, kind: 'photo' };
+    return { canvas, kind: 'photo', k };
   }
 
   let bin = new Uint8Array(n);
@@ -159,5 +161,5 @@ export function process(img, filterId, p, { invert = false, thick = 0 } = {}) {
     d[i * 4 + 3] = bin[i] ? 255 : 0;
   }
   g.putImageData(image, 0, 0);
-  return { canvas, kind: 'stencil' };
+  return { canvas, kind: 'stencil', k };
 }

@@ -75,6 +75,21 @@
   <pre id="log"></pre>
 </dialog>
 
+<dialog id="cropDlg">
+  <div class="dlg-head">
+    <strong>Crop</strong>
+    <span class="hint" id="cropInfo"></span>
+  </div>
+  <canvas id="cropCanvas"></canvas>
+  <div class="row crop-actions">
+    <span class="hint">Drag the corners, or drag outside the box to draw a new one.</span>
+    <span class="spacer"></span>
+    <button id="cropReset" class="btn">Whole image</button>
+    <button id="cropCancel" class="btn">Cancel</button>
+    <button id="cropApply" class="btn primary">Apply</button>
+  </div>
+</dialog>
+
 <script type="module" src="app.js"></script>
 </body>
 </html>
