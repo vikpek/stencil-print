@@ -1,5 +1,5 @@
 import { FILTERS, filterById, defaultParams, process } from './filters.js';
-import { Printer, buildJob, testPattern } from './printer.js';
+import { Printer, buildJob, testPattern, describe } from './printer.js';
 import { store, newId } from './store.js';
 
 const $ = id => document.getElementById(id);
@@ -673,8 +673,9 @@ async function ensureConnected() {
   try {
     await printer.connect($('showAll').checked);
   } catch (e) {
-    if (e.name === 'NotFoundError') throw e;
-    throw new Error(`${e.message}. Check that no other device or app is connected to the printer, then try again`);
+    if (e?.name === 'NotFoundError') throw e;
+    log(`Connect failed while "${printer.stage}": ${describe(e)}`);
+    throw new Error(`${printer.stage} failed: ${describe(e)}`);
   }
   say(`Connected to ${printer.name}`);
 }
@@ -694,7 +695,7 @@ async function sendJob(raster, label) {
 
 const guard = fn => async () => {
   try { await fn(); }
-  catch (e) { if (e.name !== 'NotFoundError') say(e.message, true); } // NotFoundError = picker closed
+  catch (e) { if (e?.name !== 'NotFoundError') say(describe(e), true); } // NotFoundError = picker closed
 };
 
 $('print').onclick = guard(async () => {

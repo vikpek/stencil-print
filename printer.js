@@ -2,6 +2,8 @@
 // The M08F protocol is not published; the defaults follow sibling Phomemo printers.
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
+// Some browsers reject with a bare string or an object without a message.
+export const describe = e => e?.message || e?.name || (typeof e === 'string' && e) || JSON.stringify(e) || 'unknown error';
 export const hex = buf => [...new Uint8Array(buf.buffer ?? buf, buf.byteOffset ?? 0, buf.byteLength)]
   .map(b => b.toString(16).padStart(2, '0')).join(' ');
 
@@ -40,6 +42,7 @@ export class Printer {
       ? { acceptAllDevices: true, optionalServices: KNOWN_SERVICES }
       : { filters: ['M08', 'M0', 'M8', 'Phomemo', 'Q', 'P8', 'T0'].map(namePrefix => ({ namePrefix })),
           optionalServices: KNOWN_SERVICES };
+    this.stage = 'Choosing the printer';
     this.log('Requesting device…');
     const device = await navigator.bluetooth.requestDevice(opts);
     this.device = device;
@@ -50,16 +53,18 @@ export class Printer {
       this.onState();
     });
 
+    this.stage = 'Connecting';
     this.onStatus(`Connecting to ${device.name || 'printer'}…`);
     let server;
     try {
       server = await withTimeout(device.gatt.connect(), 15000, 'Connecting');
     } catch (e) {
-      this.log(`First connect attempt failed (${e.message}); retrying once`);
+      this.log(`First connect attempt failed (${describe(e)}); retrying once`);
       try { device.gatt.disconnect(); } catch {}
       await sleep(800);
       server = await withTimeout(device.gatt.connect(), 20000, 'Connecting');
     }
+    this.stage = 'Looking for the print service';
     this.onStatus('Connected, looking for the print service…');
     this.log('Connected. Discovering services…');
     // Some browsers (Bluefy) cannot list all services, so fall back to asking for each known one.
