@@ -7,7 +7,7 @@ body { font: 15px/1.4 system-ui, -apple-system, sans-serif; background: var(--bg
 header { display: flex; align-items: center; gap: 8px; padding: 8px 12px; background: var(--panel); border-bottom: 1px solid var(--line); }
 .title { margin-right: 6px; white-space: nowrap; }
 .spacer { flex: 1; }
-#msg { color: var(--dim); font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+#msg { flex: 1; text-align: right; color: var(--dim); font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 #msg.err { color: #f87171; }
 
 .btn { font: inherit; color: inherit; padding: 9px 14px; border-radius: 9px; border: 1px solid var(--line); background: #2c2f37;
@@ -60,3 +60,18 @@ dialog::backdrop { background: #000a; }
 .linked { border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; margin: 10px 0 0; font-size: 13px; }
 .linked .btn { margin-top: 6px; }
 .btns + .linked { margin-top: 10px; }
+
+#projBtn { max-width: 34vw; overflow: hidden; text-overflow: ellipsis; display: inline-block; }
+#projBtn::after { content: ' ▾'; color: var(--dim); }
+.dlg-head { gap: 8px; }
+.proj { display: flex; align-items: center; gap: 10px; padding: 8px; border: 1px solid var(--line); border-radius: 10px; margin-bottom: 8px; }
+.proj.current { border-color: var(--accent); }
+.proj img { width: 52px; height: 72px; object-fit: cover; background: #fff; border-radius: 4px; flex: none; }
+.proj-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
+.proj-name { font: inherit; font-weight: 600; color: inherit; background: transparent; border: 1px solid transparent; border-radius: 6px;
+  padding: 4px 6px; width: 100%; -webkit-user-select: text; user-select: text; }
+.proj-name:focus { border-color: var(--line); background: #17181c; outline: none; }
+.proj .hint { font-size: 12px; padding-left: 6px; }
+#pngDlg { width: auto; max-width: 96vw; }
+#pngImg { display: block; max-width: 100%; max-height: 72dvh; margin: 0 auto; background: #fff; -webkit-touch-callout: default;
+  -webkit-user-select: auto; user-select: auto; }

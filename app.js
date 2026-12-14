@@ -1,5 +1,6 @@
 import { FILTERS, filterById, defaultParams, process } from './filters.js';
 import { Printer, buildJob, testPattern } from './printer.js';
+import { store, newId } from './store.js';
 
 const $ = id => document.getElementById(id);
 const DPMM = 8;                         // 203 dpi ≈ 8 dots per mm
@@ -23,22 +24,32 @@ function say(text, isError = false) {
 }
 
 // ---------- designs and items ----------
-// design: { img, crop, filter, params: {filterId: {...}}, invert, thick, proc }  – shared by all copies
+// design: { id, imageId, crop, filter, params: {filterId: {...}}, invert, thick, proc }  – shared by all copies
 // item:   { d: design, flip, x, y (centre, dots), s (dots per source pixel), rot (rad) }
 let items = [], sel = null;
+const images = new Map(); // imageId → loaded <img> of the original photo
+const imgOf = d => images.get(d.imageId);
 
 const drawScale = it => it.s / it.d.proc.k;
 const itemW = it => it.d.proc.canvas.width * drawScale(it);
 const itemH = it => it.d.proc.canvas.height * drawScale(it);
 const copiesOf = d => items.filter(it => it.d === d).length;
 
+// Recently used results are kept so undo/redo and reopening a look are instant.
+const procCache = new Map();
 function reprocess(d) {
   d.params[d.filter] ??= defaultParams(filterById(d.filter));
-  d.proc = process(d.img, d.filter, d.params[d.filter], { invert: d.invert, thick: d.thick, crop: d.crop });
+  const key = JSON.stringify([d.imageId, d.crop, d.filter, d.params[d.filter], d.invert, d.thick]);
+  let proc = procCache.get(key);
+  if (proc) procCache.delete(key);
+  else proc = process(imgOf(d), d.filter, d.params[d.filter], { invert: d.invert, thick: d.thick, crop: d.crop });
+  procCache.set(key, proc);
+  if (procCache.size > 12) procCache.delete(procCache.keys().next().value);
+  d.proc = proc;
 }
 
-function addImage(img) {
-  const d = { img, crop: null, filter: 'sketch', params: {}, invert: false, thick: 0, proc: null };
+function addImage(imageId) {
+  const d = { id: newId(), imageId, crop: null, filter: 'sketch', params: {}, invert: false, thick: 0, proc: null };
   reprocess(d);
   const it = { d, flip: false, x: 0, y: 0, s: 1, rot: 0 };
   const pw = pageW(), c = d.proc.canvas;
@@ -48,6 +59,7 @@ function addImage(img) {
   it.y = Math.min(PAGE_H - itemH(it) / 2, itemH(it) / 2 + 60 + n * 60);
   items.push(it);
   select(it);
+  commit();
 }
 
 // A copy shares its design: style and crop changes show up on every copy.
@@ -55,17 +67,171 @@ function duplicate(it) {
   const copy = { ...it, x: it.x + 70, y: it.y + 70 };
   items.push(copy);
   select(copy);
+  commit();
 }
 
 function makeIndependent(it) {
-  it.d = { ...it.d, params: structuredClone(it.d.params), crop: it.d.crop && { ...it.d.crop } };
+  it.d = { ...it.d, id: newId(), params: structuredClone(it.d.params), crop: it.d.crop && { ...it.d.crop } };
   buildPanel();
+  commit();
+}
+
+function removeItem(it) {
+  items = items.filter(x => x !== it);
+  select(null);
+  commit();
 }
 
 function select(it) {
   sel = it;
   buildPanel();
   draw();
+}
+
+// ---------- undo / redo ----------
+// The page is small once images are referenced by id, so every step is a full snapshot.
+function serialize() {
+  const designs = [...new Set(items.map(it => it.d))];
+  return {
+    designs: designs.map(({ id, imageId, crop, filter, params, invert, thick }) => ({ id, imageId, crop, filter, params, invert, thick })),
+    items: items.map(({ d, flip, x, y, s, rot }) => ({ d: d.id, flip, x, y, s, rot })),
+  };
+}
+
+function restore(state) {
+  const byId = new Map();
+  for (const sd of state.designs) {
+    if (!images.has(sd.imageId)) continue; // image could not be loaded
+    const d = { ...structuredClone(sd), proc: null };
+    reprocess(d);
+    byId.set(d.id, d);
+  }
+  items = state.items.filter(si => byId.has(si.d)).map(si => ({ ...si, d: byId.get(si.d) }));
+}
+
+let hist = [], hi = -1;
+
+function updateHistoryButtons() {
+  $('undo').disabled = hi <= 0;
+  $('redo').disabled = hi >= hist.length - 1;
+}
+
+// Call after every finished change: records an undo step and schedules a save.
+function commit() {
+  const json = JSON.stringify(serialize());
+  if (json === hist[hi]) return;
+  hist = hist.slice(Math.max(0, hi - 98), hi + 1);
+  hist.push(json);
+  hi = hist.length - 1;
+  updateHistoryButtons();
+  scheduleSave();
+}
+
+function stepHistory(dir) {
+  if (hist[hi + dir] === undefined) return;
+  const idx = items.indexOf(sel);
+  hi += dir;
+  restore(JSON.parse(hist[hi]));
+  select(items[idx] ?? null);
+  updateHistoryButtons();
+  scheduleSave();
+}
+
+// ---------- projects (saved automatically on this device) ----------
+let project = null; // { id, name, created, saved }
+let saveTimer = 0;
+
+function scheduleSave() {
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(saveNow, 400);
+}
+
+function thumbnail() {
+  const w = 150, c = document.createElement('canvas');
+  c.width = w; c.height = Math.round(w * PAGE_H / pageW());
+  const g = c.getContext('2d');
+  g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height);
+  g.scale(w / pageW(), w / pageW());
+  drawItems(g, items);
+  return c.toDataURL('image/jpeg', 0.7);
+}
+
+async function saveNow() {
+  clearTimeout(saveTimer);
+  if (!project || hi < 0 || (!project.saved && !items.length)) return; // never store an untouched empty project
+  try {
+    await store.putProject({ id: project.id, name: project.name, created: project.created, updated: Date.now(),
+      thumb: thumbnail(), state: JSON.parse(hist[hi]) });
+    project.saved = true;
+  } catch (e) { say(`Could not save the project: ${e.message}`, true); }
+}
+
+function projectChanged() {
+  localStorage.setItem('stencil-print-project', project.id);
+  $('projBtn').textContent = project.name;
+  select(null);
+  updateHistoryButtons();
+}
+
+function startProject() {
+  const day = new Date().toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
+  project = { id: newId(), name: `Project ${day}`, created: Date.now(), saved: false };
+  images.clear(); procCache.clear();
+  items = []; hist = []; hi = -1;
+  commit();
+  projectChanged();
+}
+
+async function openProject(id) {
+  await saveNow();
+  const rec = await store.getProject(id);
+  if (!rec) return startProject();
+  images.clear(); procCache.clear();
+  for (const r of await store.getImages(id)) {
+    const img = new Image();
+    img.src = URL.createObjectURL(new Blob([r.buf], { type: r.type }));
+    try { await img.decode(); images.set(r.id, img); } catch { say('One image of this project could not be loaded', true); }
+  }
+  project = { id: rec.id, name: rec.name, created: rec.created, saved: true };
+  restore(rec.state);
+  hist = [JSON.stringify(serialize())]; hi = 0;
+  projectChanged();
+}
+
+const esc = s => s.replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+
+async function renderProjects() {
+  await saveNow();
+  const list = (await store.listProjects()).sort((a, b) => b.updated - a.updated);
+  $('projList').innerHTML = list.map(p => `
+    <div class="proj${p.id === project.id ? ' current' : ''}" data-id="${p.id}">
+      <img src="${p.thumb}" alt="">
+      <div class="proj-main">
+        <input class="proj-name" value="${esc(p.name)}" aria-label="Project name">
+        <span class="hint">${new Date(p.updated).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })}
+          · ${p.state.items.length} design${p.state.items.length === 1 ? '' : 's'}${p.id === project.id ? ' · open now' : ''}</span>
+      </div>
+      <button class="btn open"${p.id === project.id ? ' disabled' : ''}>Open</button>
+      <button class="btn danger del">Delete</button>
+    </div>`).join('') || '<p class="hint">Nothing saved yet. A project is saved automatically as soon as you add an image.</p>';
+
+  $('projList').querySelectorAll('.proj').forEach(row => {
+    const id = row.dataset.id;
+    row.querySelector('.proj-name').onchange = async e => {
+      const rec = await store.getProject(id);
+      rec.name = e.target.value.trim() || rec.name;
+      await store.putProject(rec);
+      if (id === project.id) { project.name = rec.name; $('projBtn').textContent = rec.name; }
+    };
+    row.querySelector('.open').onclick = async () => { await openProject(id); $('projects').close(); };
+    const del = row.querySelector('.del');
+    del.onclick = async () => {
+      if (!del.dataset.armed) { del.dataset.armed = '1'; del.textContent = 'Really delete?'; return; }
+      await store.deleteProject(id);
+      if (id === project.id) startProject();
+      renderProjects();
+    };
+  });
 }
 
 // ---------- drawing ----------
@@ -275,7 +441,7 @@ cv.addEventListener('pointermove', e => {
   draw();
 });
 
-const endPointer = e => { ptrs.delete(e.pointerId); gesture = null; };
+const endPointer = e => { ptrs.delete(e.pointerId); if (gesture) commit(); gesture = null; };
 cv.addEventListener('pointerup', endPointer);
 cv.addEventListener('pointercancel', endPointer);
 
@@ -337,7 +503,7 @@ function buildPanel() {
     </div>`;
   syncGeometry();
 
-  $('fStyle').onchange = e => { d.filter = e.target.value; reprocess(d); buildPanel(); draw(); };
+  $('fStyle').onchange = e => { d.filter = e.target.value; reprocess(d); buildPanel(); draw(); commit(); };
   el.querySelectorAll('[data-p]').forEach(inp => inp.oninput = () => {
     const q = f.params.find(x => x.key === inp.dataset.p);
     p[q.key] = +inp.value;
@@ -345,22 +511,23 @@ function buildPanel() {
     scheduleReprocess();
   });
   if ($('fThick')) $('fThick').oninput = e => { d.thick = +e.target.value; $('v_thick').textContent = d.thick; scheduleReprocess(); };
-  $('fInvert').onchange = e => { d.invert = e.target.checked; reprocess(d); draw(); };
-  $('fReset').onclick = () => { d.params[d.filter] = defaultParams(f); d.thick = 0; d.invert = false; reprocess(d); buildPanel(); draw(); };
+  el.querySelectorAll('input[type=range]').forEach(inp => inp.onchange = commit);
+  $('fInvert').onchange = e => { d.invert = e.target.checked; reprocess(d); draw(); commit(); };
+  $('fReset').onclick = () => { d.params[d.filter] = defaultParams(f); d.thick = 0; d.invert = false; reprocess(d); buildPanel(); draw(); commit(); };
   $('bCrop').onclick = () => openCrop(d);
   if ($('bUnlink')) $('bUnlink').onclick = () => makeIndependent(it);
   $('gW').onchange = e => {
     const cm = parseFloat(e.target.value);
     if (cm > 0) it.s = clampScale(it, cm * 10 * DPMM * d.proc.k / d.proc.canvas.width);
-    syncGeometry(); draw();
+    syncGeometry(); draw(); commit();
   };
-  $('gR').onchange = e => { it.rot = (parseFloat(e.target.value) || 0) * Math.PI / 180; syncGeometry(); draw(); };
+  $('gR').onchange = e => { it.rot = (parseFloat(e.target.value) || 0) * Math.PI / 180; syncGeometry(); draw(); commit(); };
   $('bDup').onclick = () => duplicate(it);
-  $('bFlip').onclick = () => { it.flip = !it.flip; $('bFlip').classList.toggle('on', it.flip); draw(); };
-  $('bRot').onclick = () => { it.rot = snapRot(it.rot + Math.PI / 2); syncGeometry(); draw(); };
-  $('bFront').onclick = () => { items = items.filter(x => x !== it).concat(it); draw(); };
-  $('bCenter').onclick = () => { it.x = pageW() / 2; draw(); };
-  $('bDel').onclick = () => { items = items.filter(x => x !== it); select(null); };
+  $('bFlip').onclick = () => { it.flip = !it.flip; $('bFlip').classList.toggle('on', it.flip); draw(); commit(); };
+  $('bRot').onclick = () => { it.rot = snapRot(it.rot + Math.PI / 2); syncGeometry(); draw(); commit(); };
+  $('bFront').onclick = () => { items = items.filter(x => x !== it).concat(it); draw(); commit(); };
+  $('bCenter').onclick = () => { it.x = pageW() / 2; draw(); commit(); };
+  $('bDel').onclick = () => removeItem(it);
 }
 
 // ---------- crop dialog ----------
@@ -369,7 +536,7 @@ const cropCv = $('cropCanvas'), cropCtx = cropCv.getContext('2d');
 let crop = null; // { d, iw, ih, r: {x, y, w, h}, k (CSS px per source px), drag }
 
 function openCrop(d) {
-  const iw = d.img.naturalWidth, ih = d.img.naturalHeight;
+  const iw = imgOf(d).naturalWidth, ih = imgOf(d).naturalHeight;
   crop = { d, iw, ih, r: d.crop ? { ...d.crop } : { x: 0, y: 0, w: iw, h: ih }, k: 1, drag: null };
   $('cropDlg').showModal();
   const k = Math.min((window.innerWidth * 0.94 - 40) / iw, (window.innerHeight * 0.9 - 130) / ih);
@@ -384,7 +551,7 @@ function openCrop(d) {
 function drawCrop() {
   const { d, iw, ih, r, k } = crop, g = cropCtx, v = cropCv.width / iw;
   g.setTransform(v, 0, 0, v, 0, 0);
-  g.drawImage(d.img, 0, 0, iw, ih);
+  g.drawImage(imgOf(d), 0, 0, iw, ih);
   g.fillStyle = '#000a';
   g.beginPath(); g.rect(0, 0, iw, ih); g.rect(r.x, r.y, r.w, r.h); g.fill('evenodd');
   g.strokeStyle = '#3b82f6'; g.lineWidth = 2 / k;
@@ -440,6 +607,7 @@ $('cropApply').onclick = () => {
   $('cropDlg').close();
   syncGeometry();
   draw();
+  commit();
 };
 
 // ---------- page → 1-bit raster ----------
@@ -490,7 +658,7 @@ function renderPage() {
 }
 
 // ---------- printing ----------
-const printer = new Printer(log, updateConnection);
+const printer = new Printer(log, updateConnection, text => say(text));
 
 function updateConnection() {
   $('connect').textContent = printer.connected ? `● ${printer.name || 'Printer'}` : 'Connect printer';
@@ -502,7 +670,12 @@ function updateConnection() {
 async function ensureConnected() {
   if (printer.connected) return;
   if (!printer.supported) throw new Error('This browser has no Web Bluetooth (use Chrome, Edge or Bluefy)');
-  await printer.connect($('showAll').checked);
+  try {
+    await printer.connect($('showAll').checked);
+  } catch (e) {
+    if (e.name === 'NotFoundError') throw e;
+    throw new Error(`${e.message}. Check that no other device or app is connected to the printer, then try again`);
+  }
   say(`Connected to ${printer.name}`);
 }
 
@@ -539,13 +712,39 @@ $('disconnect').onclick = () => printer.disconnect();
 $('cancel').onclick = () => printer.cancel();
 $('testPrint').onclick = guard(async () => { await ensureConnected(); await sendJob(testPattern(pageW()), 'Test pattern'); });
 $('query').onclick = guard(async () => { await ensureConnected(); await printer.query(settings); });
+// iPad browsers ignore download links, so there the image goes to the share sheet,
+// or is shown full-size to be saved with a long press.
+const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
 $('exportPng').onclick = guard(async () => {
+  if (!items.length) throw new Error('Nothing on the page yet');
   const blob = await new Promise(res => renderPage().canvas.toBlob(res, 'image/png'));
-  const a = document.createElement('a');
-  a.href = URL.createObjectURL(blob); a.download = 'stencil-page.png';
-  a.click();
-  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+  const name = `${project.name.replace(/[^\w\- ]+/g, '').trim() || 'stencil-page'}.png`;
+  const url = URL.createObjectURL(blob);
+  if (!isIOS) {
+    const a = document.createElement('a');
+    a.href = url; a.download = name;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
+    return say(`Saved ${name}`);
+  }
+  const file = new File([blob], name, { type: 'image/png' });
+  if (navigator.canShare?.({ files: [file] })) {
+    try { await navigator.share({ files: [file] }); return; }
+    catch (e) { if (e.name === 'AbortError') return; log(`Share failed: ${e.message}`); }
+  }
+  $('pngImg').src = url;
+  $('pngDlg').showModal();
 });
+$('pngClose').onclick = () => $('pngDlg').close();
+
+// ---------- header: projects, undo, redo ----------
+$('undo').onclick = () => stepHistory(-1);
+$('redo').onclick = () => stepHistory(1);
+$('projBtn').onclick = guard(async () => { await renderProjects(); $('projects').showModal(); });
+$('projClose').onclick = () => $('projects').close();
+$('projNew').onclick = guard(async () => { await saveNow(); startProject(); $('projects').close(); });
+document.addEventListener('visibilitychange', () => { if (document.hidden) saveNow(); });
+window.addEventListener('pagehide', () => { saveNow(); });
 
 // ---------- settings dialog ----------
 $('openSettings').onclick = () => $('settings').showModal();
@@ -565,22 +764,47 @@ if (!printer.supported) $('unsupported').hidden = false;
 // ---------- image import ----------
 $('file').onchange = async e => {
   for (const f of e.target.files) {
-    const img = new Image();
-    img.src = URL.createObjectURL(f);
-    try { await img.decode(); addImage(img); }
-    catch { say(`Could not read ${f.name}`, true); }
+    try {
+      const buf = await f.arrayBuffer();
+      const img = new Image();
+      img.src = URL.createObjectURL(f);
+      await img.decode();
+      const id = newId();
+      images.set(id, img);
+      await store.putImage({ id, project: project.id, type: f.type, buf })
+        .catch(err => say(`This image will not survive a reload: ${err.message}`, true));
+      addImage(id);
+    } catch { say(`Could not read ${f.name}`, true); }
   }
   e.target.value = '';
 };
 
 window.addEventListener('keydown', e => {
-  if (!sel || /INPUT|SELECT/.test(document.activeElement?.tagName)) return;
-  if (e.key === 'Delete' || e.key === 'Backspace') { items = items.filter(x => x !== sel); select(null); }
+  if (/INPUT|SELECT|TEXTAREA/.test(document.activeElement?.tagName) || document.querySelector('dialog[open]')) return;
+  const mod = e.ctrlKey || e.metaKey, key = e.key.toLowerCase();
+  if (mod && key === 'z') { e.preventDefault(); stepHistory(e.shiftKey ? 1 : -1); }
+  else if (mod && key === 'y') { e.preventDefault(); stepHistory(1); }
+  else if (sel && (e.key === 'Delete' || e.key === 'Backspace')) removeItem(sel);
 });
 new ResizeObserver(layout).observe($('stage'));
 updateConnection();
-buildPanel();
 layout();
 
-// test hook: lets a page script add an image without the file picker
-window.stencilPrint = { addImage, renderPage, get items() { return items; } };
+// open the project that was open last time, else the most recent one, else start fresh
+(async () => {
+  try {
+    const list = await store.listProjects();
+    const last = localStorage.getItem('stencil-print-project');
+    const rec = list.find(p => p.id === last) ?? list.sort((a, b) => b.updated - a.updated)[0];
+    if (rec) await openProject(rec.id); else startProject();
+  } catch (e) {
+    startProject();
+    say(`Saving is not available in this browser: ${e.message}`, true);
+  }
+})();
+
+// test hook: lets a page script add an image without the file picker (such images are not stored)
+window.stencilPrint = {
+  addTestImage(img) { const id = newId(); images.set(id, img); addImage(id); },
+  renderPage, stepHistory, saveNow, get items() { return items; }, get project() { return project; },
+};

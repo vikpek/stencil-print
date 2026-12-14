@@ -8,12 +8,14 @@
 </head>
 <body>
 <header>
-  <strong class="title">Stencil Print</strong>
+  <button id="projBtn" class="btn" title="Projects">Project</button>
   <label class="btn primary">+ Add image<input type="file" id="file" accept="image/*" multiple hidden></label>
-  <span class="spacer"></span>
+  <button id="undo" class="btn" aria-label="Undo" title="Undo" disabled>↶</button>
+  <button id="redo" class="btn" aria-label="Redo" title="Redo" disabled>↷</button>
   <span id="msg"></span>
   <button id="connect" class="btn">Connect printer</button>
   <button id="print" class="btn primary">Print</button>
+  <button id="exportPng" class="btn">PNG</button>
   <button id="openSettings" class="btn" aria-label="Printer settings">⚙</button>
 </header>
 
@@ -43,7 +45,6 @@
   <div class="row">
     <button id="testPrint" class="btn">Print test pattern</button>
     <button id="query" class="btn">Query status</button>
-    <button id="exportPng" class="btn">Save page as PNG</button>
   </div>
   <div class="grid">
     <label>Print width (dots)<input type="number" data-s="width" step="8" min="64" max="4096"></label>
@@ -73,6 +74,25 @@
     <button id="clearLog" class="btn small">Clear</button>
   </div>
   <pre id="log"></pre>
+</dialog>
+
+<dialog id="projects">
+  <div class="dlg-head">
+    <strong>Projects</strong>
+    <span class="spacer"></span>
+    <button id="projNew" class="btn primary">New project</button>
+    <button id="projClose" class="btn">Close</button>
+  </div>
+  <p class="hint">Saved automatically on this device. Tap a name to rename it.</p>
+  <div id="projList"></div>
+</dialog>
+
+<dialog id="pngDlg">
+  <div class="dlg-head">
+    <strong>Touch and hold the image, then choose "Save to Photos"</strong>
+    <button id="pngClose" class="btn">Close</button>
+  </div>
+  <img id="pngImg" alt="Page to print">
 </dialog>
 
 <dialog id="cropDlg">

@@ -5,6 +5,11 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 export const hex = buf => [...new Uint8Array(buf.buffer ?? buf, buf.byteOffset ?? 0, buf.byteLength)]
   .map(b => b.toString(16).padStart(2, '0')).join(' ');
 
+const withTimeout = (promise, ms, what) => Promise.race([
+  promise,
+  new Promise((_, reject) => setTimeout(() => reject(new Error(`${what} timed out after ${ms / 1000} s`)), ms)),
+]);
+
 // Services seen on Phomemo printers and common BLE serial bridges.
 const KNOWN_SERVICES = [
   0xff00, 0xffe0, 0xae30, 0xfee7, 0xae00, 0xff10, 0xfff0, 0x18f0,
@@ -15,9 +20,10 @@ const KNOWN_SERVICES = [
 const PREFERRED_WRITE = ['0000ff02', '49535343-8841', '0000ffe1', '0000ae01', 'bef8d6c9', '6e400002'];
 
 export class Printer {
-  constructor(log, onState) {
+  constructor(log, onState, onStatus = () => {}) {
     this.log = log;
     this.onState = onState;
+    this.onStatus = onStatus; // short progress text for the user
     this.device = null;
     this.char = null;
     this.cancelled = false;
@@ -44,9 +50,28 @@ export class Printer {
       this.onState();
     });
 
-    const server = await device.gatt.connect();
+    this.onStatus(`Connecting to ${device.name || 'printer'}…`);
+    let server;
+    try {
+      server = await withTimeout(device.gatt.connect(), 15000, 'Connecting');
+    } catch (e) {
+      this.log(`First connect attempt failed (${e.message}); retrying once`);
+      try { device.gatt.disconnect(); } catch {}
+      await sleep(800);
+      server = await withTimeout(device.gatt.connect(), 20000, 'Connecting');
+    }
+    this.onStatus('Connected, looking for the print service…');
     this.log('Connected. Discovering services…');
-    const services = await server.getPrimaryServices();
+    // Some browsers (Bluefy) cannot list all services, so fall back to asking for each known one.
+    let services = [];
+    try { services = await withTimeout(server.getPrimaryServices(), 8000, 'Listing services'); }
+    catch (e) { this.log(`Could not list services (${e.message}); probing known ones`); }
+    if (!services.length) {
+      for (const uuid of KNOWN_SERVICES) {
+        try { services.push(await withTimeout(server.getPrimaryService(uuid), 4000, 'Service lookup')); }
+        catch { /* not on this device */ }
+      }
+    }
     const writable = [];
     for (const s of services) {
       this.log(`service ${s.uuid}`);
@@ -59,7 +84,7 @@ export class Printer {
         if (p.write || p.writeWithoutResponse) writable.push(c);
         if (p.notify || p.indicate) {
           try {
-            await c.startNotifications();
+            await withTimeout(c.startNotifications(), 4000, 'Notifications');
             c.addEventListener('characteristicvaluechanged', ev =>
               this.log(`← ${c.uuid.slice(4, 8)}: ${hex(ev.target.value)}`));
           } catch (e) { this.log(`  (notify failed on ${c.uuid}: ${e.message})`); }
@@ -87,6 +112,7 @@ export class Printer {
 
   async writeChunk(bytes, wtype = 'auto') {
     const p = this.char.properties;
+    if (!this.char.writeValueWithResponse) return this.char.writeValue(bytes); // older Web Bluetooth (Bluefy)
     const noResp = !this.forceResp && (wtype === 'noresp' || (wtype === 'auto' && p.writeWithoutResponse));
     if (noResp) {
       try { return await this.char.writeValueWithoutResponse(bytes); }
