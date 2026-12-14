@@ -1,0 +1,425 @@
+import { FILTERS, filterById, defaultParams, process } from './filters.js';
+import { Printer, buildJob, testPattern } from './printer.js';
+
+const $ = id => document.getElementById(id);
+const DPMM = 8;                         // 203 dpi ≈ 8 dots per mm
+const PAGE_H = Math.round(297 * DPMM);  // A4 length
+
+// ---------- settings ----------
+const DEFAULTS = { width: 1728, proto: 'm832', block: 0, chunk: 128, delay: 20, wtype: 'auto', feed: 60, trim: true };
+const settings = { ...DEFAULTS, ...JSON.parse(localStorage.getItem('stencil-print') || '{}') };
+const saveSettings = () => localStorage.setItem('stencil-print', JSON.stringify(settings));
+const pageW = () => Math.max(64, Math.floor(settings.width / 8) * 8);
+
+// ---------- messages / log ----------
+function log(msg) {
+  $('log').textContent += `[${new Date().toLocaleTimeString()}] ${msg}\n`;
+  $('log').scrollTop = $('log').scrollHeight;
+}
+function say(text, isError = false) {
+  $('msg').textContent = text;
+  $('msg').classList.toggle('err', isError);
+  if (text) log(text);
+}
+
+// ---------- items on the page ----------
+// item: { img, filter, params: {filterId: {...}}, invert, flip, thick, x, y (centre, dots), s (scale), rot (rad), proc }
+let items = [], sel = null;
+
+const itemW = it => it.proc.canvas.width * it.s;
+const itemH = it => it.proc.canvas.height * it.s;
+
+function reprocess(it) {
+  it.params[it.filter] ??= defaultParams(filterById(it.filter));
+  it.proc = process(it.img, it.filter, it.params[it.filter], { invert: it.invert, thick: it.thick });
+}
+
+function addImage(img) {
+  const it = { img, filter: 'sketch', params: {}, invert: false, flip: false, thick: 0, x: 0, y: 0, s: 1, rot: 0, proc: null };
+  reprocess(it);
+  const pw = pageW();
+  it.s = Math.min((pw * 0.5) / it.proc.canvas.width, (PAGE_H * 0.4) / it.proc.canvas.height);
+  const n = items.length;
+  it.x = pw / 2 + (n % 3 - 1) * 60 * (n ? 1 : 0);
+  it.y = Math.min(PAGE_H - itemH(it) / 2, itemH(it) / 2 + 60 + n * 60);
+  items.push(it);
+  select(it);
+}
+
+function duplicate(it) {
+  const copy = { ...it, params: structuredClone(it.params), x: it.x + 70, y: it.y + 70 };
+  items.push(copy);
+  select(copy);
+}
+
+function select(it) {
+  sel = it;
+  buildPanel();
+  draw();
+}
+
+// ---------- drawing ----------
+const cv = $('page'), ctx = cv.getContext('2d');
+let unit = 1; // page dots per CSS pixel
+
+function layout() {
+  const st = $('stage'), pad = 28;
+  const availW = st.clientWidth - pad, availH = st.clientHeight - pad;
+  const k = Math.min(availW / pageW(), availH / PAGE_H);
+  const cssW = Math.max(50, Math.floor(pageW() * k)), cssH = Math.max(50, Math.floor(PAGE_H * k));
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  cv.style.width = cssW + 'px'; cv.style.height = cssH + 'px';
+  cv.width = Math.round(cssW * dpr); cv.height = Math.round(cssH * dpr);
+  unit = pageW() / cssW;
+  draw();
+}
+
+function placeItem(g, it) {
+  g.translate(it.x, it.y);
+  g.rotate(it.rot);
+  g.scale(it.s * (it.flip ? -1 : 1), it.s);
+}
+
+function drawItems(g, list) {
+  for (const it of list) {
+    g.save();
+    placeItem(g, it);
+    g.drawImage(it.proc.canvas, -it.proc.canvas.width / 2, -it.proc.canvas.height / 2);
+    g.restore();
+  }
+}
+
+const HANDLE_GAP = 34; // CSS px between the box and the rotate handle
+
+let drawQueued = false;
+function draw() {
+  if (drawQueued) return;
+  drawQueued = true;
+  requestAnimationFrame(() => {
+    drawQueued = false;
+    const v = cv.width / pageW();
+    ctx.setTransform(v, 0, 0, v, 0, 0);
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(0, 0, pageW(), PAGE_H);
+    ctx.imageSmoothingQuality = 'high';
+    drawItems(ctx, items);
+    if (!sel) return;
+    const hw = itemW(sel) / 2, hh = itemH(sel) / 2;
+    ctx.save();
+    ctx.translate(sel.x, sel.y);
+    ctx.rotate(sel.rot);
+    ctx.strokeStyle = '#3b82f6'; ctx.fillStyle = '#fff';
+    ctx.lineWidth = 1.5 * unit;
+    ctx.setLineDash([6 * unit, 4 * unit]);
+    ctx.strokeRect(-hw, -hh, hw * 2, hh * 2);
+    ctx.setLineDash([]);
+    ctx.beginPath(); ctx.moveTo(0, -hh); ctx.lineTo(0, -hh - HANDLE_GAP * unit); ctx.stroke();
+    const dot = (x, y, fill) => {
+      ctx.beginPath(); ctx.arc(x, y, 8 * unit, 0, 7);
+      ctx.fillStyle = fill; ctx.fill(); ctx.stroke();
+    };
+    for (const [sx, sy] of [[-1, -1], [1, -1], [1, 1], [-1, 1]]) dot(sx * hw, sy * hh, '#fff');
+    dot(0, -hh - HANDLE_GAP * unit, '#3b82f6');
+    ctx.restore();
+  });
+}
+
+// ---------- pointer interaction ----------
+const toPage = e => {
+  const r = cv.getBoundingClientRect();
+  return { x: (e.clientX - r.left) / r.width * pageW(), y: (e.clientY - r.top) / r.height * PAGE_H };
+};
+const toLocal = (it, p) => {
+  const dx = p.x - it.x, dy = p.y - it.y, c = Math.cos(-it.rot), s = Math.sin(-it.rot);
+  return { x: dx * c - dy * s, y: dx * s + dy * c };
+};
+const hits = (it, p) => {
+  const l = toLocal(it, p);
+  return Math.abs(l.x) <= itemW(it) / 2 && Math.abs(l.y) <= itemH(it) / 2;
+};
+const snapRot = a => {
+  const q = Math.PI / 2, near = Math.round(a / q) * q;
+  return Math.abs(a - near) < 0.035 ? near : a;
+};
+const clampScale = (it, s) => Math.max(40 / it.proc.canvas.width, Math.min(s, (pageW() * 3) / it.proc.canvas.width));
+
+const ptrs = new Map();
+let gesture = null;
+
+function startPinch() {
+  const [a, b] = [...ptrs.values()];
+  gesture = { mode: 'pinch', d0: Math.hypot(b.x - a.x, b.y - a.y) || 1, a0: Math.atan2(b.y - a.y, b.x - a.x),
+    c0: { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 }, s0: sel.s, rot0: sel.rot, x0: sel.x, y0: sel.y };
+}
+
+cv.addEventListener('pointerdown', e => {
+  cv.setPointerCapture(e.pointerId);
+  const p = toPage(e);
+  ptrs.set(e.pointerId, p);
+  if (ptrs.size === 2 && sel) return startPinch();
+  if (ptrs.size !== 1) return;
+
+  if (sel) {
+    const l = toLocal(sel, p), hw = itemW(sel) / 2, hh = itemH(sel) / 2, reach = 22 * unit;
+    if (Math.hypot(l.x, l.y + hh + HANDLE_GAP * unit) < reach) {
+      gesture = { mode: 'rotate', a0: Math.atan2(p.y - sel.y, p.x - sel.x), rot0: sel.rot };
+      return;
+    }
+    for (const [sx, sy] of [[-1, -1], [1, -1], [1, 1], [-1, 1]]) {
+      if (Math.hypot(l.x - sx * hw, l.y - sy * hh) < reach) {
+        gesture = { mode: 'scale', d0: Math.hypot(p.x - sel.x, p.y - sel.y) || 1, s0: sel.s };
+        return;
+      }
+    }
+  }
+  const hit = [...items].reverse().find(it => hits(it, p)) ?? null;
+  if (hit !== sel) select(hit);
+  gesture = hit ? { mode: 'move', p0: p, x0: hit.x, y0: hit.y } : null;
+});
+
+cv.addEventListener('pointermove', e => {
+  if (!ptrs.has(e.pointerId) || !gesture || !sel) return;
+  const p = toPage(e);
+  ptrs.set(e.pointerId, p);
+  const g = gesture;
+  if (g.mode === 'move') {
+    sel.x = g.x0 + p.x - g.p0.x; sel.y = g.y0 + p.y - g.p0.y;
+  } else if (g.mode === 'scale') {
+    sel.s = clampScale(sel, g.s0 * Math.hypot(p.x - sel.x, p.y - sel.y) / g.d0);
+  } else if (g.mode === 'rotate') {
+    sel.rot = snapRot(g.rot0 + Math.atan2(p.y - sel.y, p.x - sel.x) - g.a0);
+  } else if (g.mode === 'pinch' && ptrs.size >= 2) {
+    const [a, b] = [...ptrs.values()];
+    sel.s = clampScale(sel, g.s0 * Math.hypot(b.x - a.x, b.y - a.y) / g.d0);
+    sel.rot = snapRot(g.rot0 + Math.atan2(b.y - a.y, b.x - a.x) - g.a0);
+    sel.x = g.x0 + (a.x + b.x) / 2 - g.c0.x; sel.y = g.y0 + (a.y + b.y) / 2 - g.c0.y;
+  }
+  syncGeometry();
+  draw();
+});
+
+const endPointer = e => { ptrs.delete(e.pointerId); gesture = null; };
+cv.addEventListener('pointerup', endPointer);
+cv.addEventListener('pointercancel', endPointer);
+
+// ---------- side panel ----------
+const fmt = (v, step) => (step < 1 ? (+v).toFixed(step < 0.1 ? 2 : 1) : String(Math.round(v)));
+
+function syncGeometry() {
+  if (!sel || !$('gW')) return;
+  if (document.activeElement !== $('gW')) $('gW').value = (itemW(sel) / DPMM / 10).toFixed(1);
+  if (document.activeElement !== $('gR')) $('gR').value = Math.round(((sel.rot * 180 / Math.PI) % 360 + 360) % 360);
+  $('gH').textContent = `${(itemH(sel) / DPMM / 10).toFixed(1)} cm high`;
+}
+
+let procTimer = 0;
+function scheduleReprocess() {
+  clearTimeout(procTimer);
+  procTimer = setTimeout(() => { if (sel) { reprocessShared(sel); draw(); } }, 30);
+}
+// Copies made with Duplicate share the processed image until one of them is changed.
+function reprocessShared(it) { reprocess(it); }
+
+function buildPanel() {
+  const el = $('panel');
+  if (!sel) {
+    el.innerHTML = `<p class="hint">${items.length
+      ? 'Tap a design to select it.'
+      : 'Add an image to start. Drag to move it, use the corner dots to resize and the blue dot to rotate. On a touch screen, two fingers resize and rotate.'}</p>
+      <p class="hint">Page: A4, ${(pageW() / DPMM / 10).toFixed(1)} × 29.7 cm</p>`;
+    return;
+  }
+  const it = sel, f = filterById(it.filter);
+  it.params[it.filter] ??= defaultParams(f);
+  const p = it.params[it.filter];
+  el.innerHTML = `
+    <h3>Stencil style</h3>
+    <label><select id="fStyle">${FILTERS.map(x => `<option value="${x.id}"${x.id === it.filter ? ' selected' : ''}>${x.name}</option>`).join('')}</select></label>
+    ${f.params.map(q => `<label><span>${q.label} <span class="val" id="v_${q.key}">${fmt(p[q.key], q.step)}</span></span>
+      <input type="range" data-p="${q.key}" min="${q.min}" max="${q.max}" step="${q.step}" value="${p[q.key]}"></label>`).join('')}
+    ${f.photo ? '' : `<label><span>Line thickness <span class="val" id="v_thick">${it.thick}</span></span>
+      <input type="range" id="fThick" min="-3" max="5" step="1" value="${it.thick}"></label>`}
+    <label class="check"><input type="checkbox" id="fInvert"${it.invert ? ' checked' : ''}> Invert black and white</label>
+    <button class="btn small" id="fReset">Reset style</button>
+    <h3>Size and position</h3>
+    <div class="two">
+      <label>Width (cm)<input type="number" id="gW" step="0.1" min="0.5" inputmode="decimal"></label>
+      <label>Rotation (°)<input type="number" id="gR" step="1" inputmode="numeric"></label>
+    </div>
+    <p class="hint" id="gH" style="margin:-4px 0 12px"></p>
+    <div class="btns">
+      <button class="btn" id="bDup">Duplicate</button>
+      <button class="btn${it.flip ? ' on' : ''}" id="bFlip">Mirror</button>
+      <button class="btn" id="bRot">Rotate 90°</button>
+      <button class="btn" id="bFront">To front</button>
+      <button class="btn" id="bCenter">Centre</button>
+      <button class="btn danger" id="bDel">Delete</button>
+    </div>`;
+  syncGeometry();
+
+  $('fStyle').onchange = e => { it.filter = e.target.value; reprocess(it); buildPanel(); draw(); };
+  el.querySelectorAll('[data-p]').forEach(inp => inp.oninput = () => {
+    const q = f.params.find(x => x.key === inp.dataset.p);
+    p[q.key] = +inp.value;
+    $('v_' + q.key).textContent = fmt(inp.value, q.step);
+    scheduleReprocess();
+  });
+  if ($('fThick')) $('fThick').oninput = e => { it.thick = +e.target.value; $('v_thick').textContent = it.thick; scheduleReprocess(); };
+  $('fInvert').onchange = e => { it.invert = e.target.checked; reprocess(it); draw(); };
+  $('fReset').onclick = () => { it.params[it.filter] = defaultParams(f); it.thick = 0; it.invert = false; reprocess(it); buildPanel(); draw(); };
+  $('gW').onchange = e => {
+    const cm = parseFloat(e.target.value);
+    if (cm > 0) it.s = clampScale(it, cm * 10 * DPMM / it.proc.canvas.width);
+    syncGeometry(); draw();
+  };
+  $('gR').onchange = e => { it.rot = (parseFloat(e.target.value) || 0) * Math.PI / 180; syncGeometry(); draw(); };
+  $('bDup').onclick = () => duplicate(it);
+  $('bFlip').onclick = () => { it.flip = !it.flip; $('bFlip').classList.toggle('on', it.flip); draw(); };
+  $('bRot').onclick = () => { it.rot = snapRot(it.rot + Math.PI / 2); syncGeometry(); draw(); };
+  $('bFront').onclick = () => { items = items.filter(x => x !== it).concat(it); draw(); };
+  $('bCenter').onclick = () => { it.x = pageW() / 2; draw(); };
+  $('bDel').onclick = () => { items = items.filter(x => x !== it); select(null); };
+}
+
+// ---------- page → 1-bit raster ----------
+// Stencil designs are cut to pure black/white; "Original" designs are dithered.
+function renderPage() {
+  const w = pageW(), h = PAGE_H;
+  const c = document.createElement('canvas');
+  c.width = w; c.height = h;
+  const g = c.getContext('2d', { willReadFrequently: true });
+  g.fillStyle = '#fff'; g.fillRect(0, 0, w, h);
+  g.imageSmoothingQuality = 'high';
+  drawItems(g, items);
+  const img = g.getImageData(0, 0, w, h), d = img.data;
+
+  // mask of pixels whose topmost content is a photo (those get dithered)
+  let photoMask = null;
+  if (items.some(it => it.proc.kind === 'photo')) {
+    const m = document.createElement('canvas');
+    m.width = w; m.height = h;
+    const mg = m.getContext('2d', { willReadFrequently: true });
+    for (const it of items) {
+      mg.globalCompositeOperation = it.proc.kind === 'photo' ? 'source-over' : 'destination-out';
+      drawItems(mg, [it]);
+    }
+    photoMask = mg.getImageData(0, 0, w, h).data;
+  }
+
+  const lum = new Float32Array(w * h);
+  for (let i = 0; i < lum.length; i++) lum[i] = 0.299 * d[i * 4] + 0.587 * d[i * 4 + 1] + 0.114 * d[i * 4 + 2];
+  const bw = w >> 3, bits = new Uint8Array(bw * h);
+  let last = -1;
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const i = y * w + x, black = lum[i] < 128;
+    if (black) { bits[y * bw + (x >> 3)] |= 0x80 >> (x & 7); last = y; }
+    if (photoMask && photoMask[i * 4 + 3] > 127) { // Floyd–Steinberg
+      const err = lum[i] - (black ? 0 : 255);
+      if (x + 1 < w) lum[i + 1] += err * 7 / 16;
+      if (y + 1 < h) {
+        if (x > 0) lum[i + w - 1] += err * 3 / 16;
+        lum[i + w] += err * 5 / 16;
+        if (x + 1 < w) lum[i + w + 1] += err / 16;
+      }
+    }
+    d[i * 4] = d[i * 4 + 1] = d[i * 4 + 2] = black ? 0 : 255;
+  }
+  g.putImageData(img, 0, 0);
+  return { bits, widthBytes: bw, height: h, lastRow: last, canvas: c };
+}
+
+// ---------- printing ----------
+const printer = new Printer(log, updateConnection);
+
+function updateConnection() {
+  $('connect').textContent = printer.connected ? `● ${printer.name || 'Printer'}` : 'Connect printer';
+  $('connect').classList.toggle('on', printer.connected);
+  $('disconnect').disabled = !printer.connected;
+  $('connect2').disabled = printer.connected;
+}
+
+async function ensureConnected() {
+  if (printer.connected) return;
+  if (!printer.supported) throw new Error('This browser has no Web Bluetooth (use Chrome, Edge or Bluefy)');
+  await printer.connect($('showAll').checked);
+  say(`Connected to ${printer.name}`);
+}
+
+async function sendJob(raster, label) {
+  const job = buildJob(raster, settings);
+  say(`${label}: ${raster.widthBytes * 8}×${raster.height} dots, ${Math.round(job.length / 1024)} kB…`);
+  $('progressBar').hidden = false; $('progress').value = 0;
+  const t0 = performance.now();
+  try {
+    await printer.send(job, settings, v => { $('progress').value = v; });
+    say(`Sent in ${((performance.now() - t0) / 1000).toFixed(0)} s`);
+  } finally {
+    $('progressBar').hidden = true;
+  }
+}
+
+const guard = fn => async () => {
+  try { await fn(); }
+  catch (e) { if (e.name !== 'NotFoundError') say(e.message, true); } // NotFoundError = picker closed
+};
+
+$('print').onclick = guard(async () => {
+  if (!items.length) throw new Error('Nothing on the page yet');
+  await ensureConnected();
+  const r = renderPage();
+  if (r.lastRow < 0) throw new Error('The page is blank with these settings');
+  if (settings.trim) r.height = Math.min(r.height, r.lastRow + 1 + 40);
+  r.bits = r.bits.subarray(0, r.height * r.widthBytes);
+  await sendJob(r, 'Printing');
+});
+$('connect').onclick = guard(async () => { if (printer.connected) $('settings').showModal(); else await ensureConnected(); });
+$('connect2').onclick = guard(ensureConnected);
+$('disconnect').onclick = () => printer.disconnect();
+$('cancel').onclick = () => printer.cancel();
+$('testPrint').onclick = guard(async () => { await ensureConnected(); await sendJob(testPattern(pageW()), 'Test pattern'); });
+$('query').onclick = guard(async () => { await ensureConnected(); await printer.query(settings); });
+$('exportPng').onclick = guard(async () => {
+  const blob = await new Promise(res => renderPage().canvas.toBlob(res, 'image/png'));
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob); a.download = 'stencil-page.png';
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+});
+
+// ---------- settings dialog ----------
+$('openSettings').onclick = () => $('settings').showModal();
+document.querySelectorAll('[data-s]').forEach(inp => {
+  const key = inp.dataset.s, isCheck = inp.type === 'checkbox';
+  if (isCheck) inp.checked = settings[key]; else inp.value = settings[key];
+  inp.onchange = () => {
+    settings[key] = isCheck ? inp.checked : inp.type === 'number' ? (parseInt(inp.value, 10) || 0) : inp.value;
+    saveSettings();
+    if (key === 'width') { layout(); buildPanel(); }
+  };
+});
+$('copyLog').onclick = () => navigator.clipboard?.writeText($('log').textContent);
+$('clearLog').onclick = () => { $('log').textContent = ''; };
+if (!printer.supported) $('unsupported').hidden = false;
+
+// ---------- image import ----------
+$('file').onchange = async e => {
+  for (const f of e.target.files) {
+    const img = new Image();
+    img.src = URL.createObjectURL(f);
+    try { await img.decode(); addImage(img); }
+    catch { say(`Could not read ${f.name}`, true); }
+  }
+  e.target.value = '';
+};
+
+window.addEventListener('keydown', e => {
+  if (!sel || /INPUT|SELECT/.test(document.activeElement?.tagName)) return;
+  if (e.key === 'Delete' || e.key === 'Backspace') { items = items.filter(x => x !== sel); select(null); }
+});
+new ResizeObserver(layout).observe($('stage'));
+updateConnection();
+buildPanel();
+layout();
+
+// test hook: lets a page script add an image without the file picker
+window.stencilPrint = { addImage, renderPage, get items() { return items; } };

@@ -1,9 +1,12 @@
 # Stencil Print
 
-Web app for printing tattoo stencils on a Phomemo M08F over Web Bluetooth.
+Web app for laying out and printing tattoo stencils on a Phomemo M08F over Web Bluetooth. No backend: everything runs in the browser.
 
-Current state: connection test page (`index.html`). Serve it over https or localhost:
+- Import images, turn them into stencils (several styles), move / scale / rotate / duplicate them on an A4 page, print.
+- Works in Chrome and Edge (desktop, Android) and in the Bluefy browser on iPad. Needs https or localhost.
+
+Run locally:
 
     python -m http.server 8377
 
-then open http://localhost:8377 in Chrome/Edge (or Bluefy on iPad, via https).
+The M08F protocol is not published; the printer defaults (width, command set) are guesses from sibling Phomemo models and can be changed under the gear button.
