@@ -1,0 +1,370 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Stencil Print – M08F connection test</title>
+<style>
+  :root { color-scheme: light dark; --gap: 12px; }
+  * { box-sizing: border-box; }
+  body { font: 15px/1.4 system-ui, sans-serif; margin: 0 auto; padding: 16px; max-width: 900px; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  h2 { font-size: 15px; margin: 0 0 8px; }
+  p.sub { margin: 0 0 16px; opacity: .7; }
+  section { border: 1px solid #8885; border-radius: 10px; padding: 14px; margin-bottom: var(--gap); }
+  button { font: inherit; padding: 9px 14px; border-radius: 8px; border: 1px solid #8888; background: #8882; cursor: pointer; }
+  button.primary { background: #2563eb; border-color: #2563eb; color: #fff; }
+  button:disabled { opacity: .45; cursor: default; }
+  .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 10px; }
+  label { display: flex; flex-direction: column; gap: 3px; font-size: 13px; }
+  label.check { flex-direction: row; align-items: center; gap: 6px; }
+  input[type=number], select { font: inherit; padding: 6px 8px; border-radius: 6px; border: 1px solid #8888; background: transparent; color: inherit; width: 100%; }
+  #status { font-weight: 600; }
+  #preview { max-width: 100%; border: 1px solid #8885; background: #fff; display: block; margin-top: 10px; image-rendering: pixelated; }
+  #log { font: 12px/1.45 ui-monospace, Consolas, monospace; white-space: pre-wrap; word-break: break-all; max-height: 320px; overflow: auto; background: #8881; border-radius: 8px; padding: 10px; margin: 8px 0 0; }
+  .warn { background: #f59e0b33; border-color: #f59e0b; }
+  progress { width: 100%; }
+</style>
+</head>
+<body>
+<h1>Stencil Print – M08F connection test</h1>
+<p class="sub">Step 0: can the browser reach the printer and put ink (well, heat) on paper?</p>
+
+<section id="unsupported" class="warn" hidden>
+  This browser has no Web Bluetooth. Use Chrome or Edge on Windows/Android/macOS, or the <b>Bluefy</b> browser on iPad/iPhone.
+  The page must be opened via <code>https://</code> or <code>http://localhost</code>.
+</section>
+
+<section>
+  <h2>1 · Connect</h2>
+  <div class="row">
+    <button id="connect" class="primary">Connect to printer</button>
+    <button id="disconnect" disabled>Disconnect</button>
+    <label class="check"><input type="checkbox" id="showAll"> show all Bluetooth devices</label>
+    <span id="status">Not connected</span>
+  </div>
+</section>
+
+<section>
+  <h2>2 · What to print</h2>
+  <div class="row">
+    <button id="usePattern">Test pattern</button>
+    <label>Image file <input type="file" id="file" accept="image/*"></label>
+    <label>Mode
+      <select id="mode">
+        <option value="dither">Dither (photo)</option>
+        <option value="threshold">Threshold (line art)</option>
+      </select>
+    </label>
+  </div>
+  <canvas id="preview" width="16" height="16"></canvas>
+</section>
+
+<section>
+  <h2>3 · Print</h2>
+  <div class="grid">
+    <label>Print width (dots)
+      <input type="number" id="width" value="1728" step="8" min="8">
+    </label>
+    <label>Command set
+      <select id="proto">
+        <option value="m832">A4-style (1F 11 …, like M832)</option>
+        <option value="escpos">Generic ESC/POS (ESC @ + feed)</option>
+        <option value="raw">Raster only (GS v 0)</option>
+      </select>
+    </label>
+    <label>Lines per raster block (0 = whole image)
+      <input type="number" id="block" value="0" min="0" max="65535">
+    </label>
+    <label>Chunk size (bytes)
+      <input type="number" id="chunk" value="128" min="20" max="512">
+    </label>
+    <label>Delay between chunks (ms)
+      <input type="number" id="delay" value="20" min="0" max="500">
+    </label>
+    <label>Write type
+      <select id="wtype">
+        <option value="auto">Auto</option>
+        <option value="noresp">Without response</option>
+        <option value="resp">With response</option>
+      </select>
+    </label>
+    <label>Feed after print (dots, ESC/POS only)
+      <input type="number" id="feed" value="60" min="0" max="255">
+    </label>
+  </div>
+  <div class="row" style="margin-top:12px">
+    <button id="print" class="primary" disabled>Print</button>
+    <button id="cancel" disabled>Cancel</button>
+    <button id="query" disabled>Query status</button>
+  </div>
+  <progress id="progress" value="0" max="1" hidden></progress>
+</section>
+
+<section>
+  <div class="row">
+    <h2 style="margin:0">Log</h2>
+    <button id="copyLog">Copy log</button>
+    <button id="clearLog">Clear</button>
+  </div>
+  <pre id="log"></pre>
+</section>
+
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const hex = buf => [...new Uint8Array(buf.buffer ?? buf, buf.byteOffset ?? 0, buf.byteLength)]
+  .map(b => b.toString(16).padStart(2, '0')).join(' ');
+
+function log(msg) {
+  const t = new Date().toLocaleTimeString();
+  $('log').textContent += `[${t}] ${msg}\n`;
+  $('log').scrollTop = $('log').scrollHeight;
+}
+
+// ---------- Bluetooth ----------
+// Services seen on Phomemo printers and common BLE serial bridges.
+const KNOWN_SERVICES = [
+  0xff00, 0xffe0, 0xae30, 0xfee7, 0xae00, 0xff10, 0xfff0, 0x18f0,
+  '49535343-fe7d-4ae5-8fa9-9fafd205e455',
+  'e7810a71-73ae-499d-8c15-faa9aef0c3f2',
+  '6e400001-b5a3-f393-e0a9-e50e24dcca9e',
+];
+const PREFERRED_WRITE = ['0000ff02', '49535343-8841', '0000ffe1', '0000ae01', 'bef8d6c9', '6e400002'];
+
+let device = null, writeChar = null, cancelled = false, busy = false;
+
+function setConnected(on, name) {
+  $('status').textContent = on ? `Connected: ${name}` : 'Not connected';
+  $('connect').disabled = on;
+  $('disconnect').disabled = !on;
+  $('print').disabled = !on;
+  $('query').disabled = !on;
+}
+
+async function connect() {
+  const opts = $('showAll').checked
+    ? { acceptAllDevices: true, optionalServices: KNOWN_SERVICES }
+    : { filters: ['M08', 'M0', 'M8', 'Phomemo', 'Q', 'P8', 'T0'].map(namePrefix => ({ namePrefix })),
+        optionalServices: KNOWN_SERVICES };
+  log('Requesting device…');
+  device = await navigator.bluetooth.requestDevice(opts);
+  log(`Selected "${device.name}" (id ${device.id})`);
+  device.addEventListener('gattserverdisconnected', () => {
+    log('Disconnected.');
+    writeChar = null;
+    setConnected(false);
+  });
+
+  const server = await device.gatt.connect();
+  log('GATT connected. Discovering services…');
+  const services = await server.getPrimaryServices();
+  const writable = [];
+  for (const s of services) {
+    log(`service ${s.uuid}`);
+    let chars = [];
+    try { chars = await s.getCharacteristics(); } catch (e) { log(`  (no characteristics: ${e.message})`); }
+    for (const c of chars) {
+      const p = c.properties;
+      const props = ['read', 'write', 'writeWithoutResponse', 'notify', 'indicate'].filter(k => p[k]).join(', ');
+      log(`  char ${c.uuid}  [${props}]`);
+      if (p.write || p.writeWithoutResponse) writable.push(c);
+      if (p.notify || p.indicate) {
+        try {
+          await c.startNotifications();
+          c.addEventListener('characteristicvaluechanged', ev =>
+            log(`← ${c.uuid.slice(4, 8)}: ${hex(ev.target.value)}`));
+        } catch (e) { log(`  (notify failed on ${c.uuid}: ${e.message})`); }
+      }
+    }
+  }
+  if (!services.length) log('No accessible services. Copy this log – the service list needs extending.');
+
+  for (const pref of PREFERRED_WRITE) {
+    writeChar = writable.find(c => c.uuid.startsWith(pref));
+    if (writeChar) break;
+  }
+  writeChar ??= writable[0] ?? null;
+  if (!writeChar) throw new Error('No writable characteristic found – copy the log so the service list can be extended.');
+  log(`Using write characteristic ${writeChar.uuid}`);
+  setConnected(true, device.name);
+}
+
+async function writeChunk(bytes) {
+  const mode = $('wtype').value;
+  const p = writeChar.properties;
+  const noResp = mode === 'noresp' || (mode === 'auto' && p.writeWithoutResponse);
+  if (noResp) {
+    try { return await writeChar.writeValueWithoutResponse(bytes); }
+    catch (e) {
+      if (mode !== 'auto' || !p.write) throw e;
+      log(`write-without-response failed (${e.message}); switching to with-response`);
+      $('wtype').value = 'resp';
+    }
+  }
+  await writeChar.writeValueWithResponse(bytes);
+}
+
+async function send(bytes, withProgress) {
+  const size = Math.max(20, +$('chunk').value || 128);
+  const delay = +$('delay').value || 0;
+  for (let i = 0; i < bytes.length; i += size) {
+    if (cancelled) throw new Error('Cancelled');
+    await writeChunk(bytes.subarray(i, i + size));
+    if (delay) await sleep(delay);
+    if (withProgress) $('progress').value = Math.min(1, (i + size) / bytes.length);
+  }
+}
+
+// ---------- Image → 1-bit raster ----------
+let source = null; // canvas or image used as print source
+
+function testPattern(w) {
+  const h = 480, c = document.createElement('canvas');
+  c.width = w; c.height = h;
+  const g = c.getContext('2d');
+  g.fillStyle = '#fff'; g.fillRect(0, 0, w, h);
+  g.fillStyle = '#000'; g.strokeStyle = '#000';
+  g.lineWidth = 4; g.strokeRect(2, 2, w - 4, h - 4);
+  // ruler: tick every 50 dots, label every 100 – shows where the real print width ends
+  g.font = '22px sans-serif'; g.textBaseline = 'top';
+  for (let x = 0; x < w; x += 50) {
+    const big = x % 100 === 0;
+    g.fillRect(x, 4, 2, big ? 40 : 20);
+    if (big) g.fillText(String(x), x + 5, 24);
+  }
+  g.font = 'bold 72px sans-serif';
+  g.fillText('Hello M08F', 40, 90);
+  g.font = '30px sans-serif';
+  g.fillText(`width ${w} dots · ${new Date().toLocaleString()}`, 40, 180);
+  // grey ramp (tests dithering) and solid blocks (tests heat)
+  const ramp = g.createLinearGradient(40, 0, w - 40, 0);
+  ramp.addColorStop(0, '#000'); ramp.addColorStop(1, '#fff');
+  g.fillStyle = ramp; g.fillRect(40, 240, w - 80, 70);
+  g.fillStyle = '#000';
+  for (let i = 0; i < 8; i++) g.fillRect(40 + i * 90, 340, 60, 60);
+  for (let i = 1; i <= 6; i++) g.fillRect(800, 335 + i * 12, Math.min(w - 840, 600), i);
+  g.font = '24px sans-serif';
+  g.fillText('◄ left edge', 12, 430);
+  g.textAlign = 'right'; g.fillText('right edge ►', w - 12, 430);
+  return c;
+}
+
+function rasterize() {
+  const w = Math.max(8, Math.floor((+$('width').value || 1728) / 8) * 8);
+  const src = source ?? testPattern(w);
+  const sw = src.naturalWidth ?? src.width, sh = src.naturalHeight ?? src.height;
+  const scale = source ? Math.min(1, w / sw) : 1; // never upscale an imported image
+  const dw = Math.round(sw * scale), h = Math.max(1, Math.round(sh * scale));
+  const c = $('preview');
+  c.width = w; c.height = h;
+  const g = c.getContext('2d', { willReadFrequently: true });
+  g.fillStyle = '#fff'; g.fillRect(0, 0, w, h);
+  g.drawImage(src, Math.floor((w - dw) / 2), 0, dw, h);
+
+  const img = g.getImageData(0, 0, w, h), d = img.data;
+  const lum = new Float32Array(w * h);
+  for (let i = 0; i < lum.length; i++) {
+    const a = d[i * 4 + 3] / 255;
+    lum[i] = (0.299 * d[i * 4] + 0.587 * d[i * 4 + 1] + 0.114 * d[i * 4 + 2]) * a + 255 * (1 - a);
+  }
+  const dither = $('mode').value === 'dither';
+  const bw = Math.ceil(w / 8), bits = new Uint8Array(bw * h);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const i = y * w + x, black = lum[i] < 128;
+    if (black) bits[y * bw + (x >> 3)] |= 0x80 >> (x & 7);
+    if (dither) { // Floyd–Steinberg
+      const err = lum[i] - (black ? 0 : 255);
+      if (x + 1 < w) lum[i + 1] += err * 7 / 16;
+      if (y + 1 < h) {
+        if (x > 0) lum[i + w - 1] += err * 3 / 16;
+        lum[i + w] += err * 5 / 16;
+        if (x + 1 < w) lum[i + w + 1] += err / 16;
+      }
+    }
+    const v = black ? 0 : 255;
+    d[i * 4] = d[i * 4 + 1] = d[i * 4 + 2] = v; d[i * 4 + 3] = 255;
+  }
+  g.putImageData(img, 0, 0);
+  return { bits, widthBytes: bw, height: h };
+}
+
+// ---------- Print job ----------
+function buildJob({ bits, widthBytes, height }) {
+  const proto = $('proto').value;
+  const parts = [];
+  if (proto === 'escpos') parts.push([0x1b, 0x40]);          // ESC @  init
+  if (proto === 'm832') parts.push([0x1f, 0x11, 0x35, 0x00]); // raster data is uncompressed
+  const per = +$('block').value || 65535;
+  for (let y = 0; y < height; y += per) {
+    const n = Math.min(per, height - y);
+    parts.push([0x1d, 0x76, 0x30, 0x00, widthBytes & 255, widthBytes >> 8, n & 255, n >> 8]); // GS v 0
+    parts.push(bits.subarray(y * widthBytes, (y + n) * widthBytes));
+  }
+  if (proto === 'escpos') parts.push([0x1b, 0x4a, +$('feed').value & 255]); // ESC J  feed
+  if (proto === 'm832') parts.push([0x1f, 0x11, 0x11]);                     // status query ends the job
+  const out = new Uint8Array(parts.reduce((s, p) => s + p.length, 0));
+  let o = 0;
+  for (const p of parts) { out.set(p, o); o += p.length; }
+  return out;
+}
+
+async function print() {
+  if (busy) return;
+  busy = true; cancelled = false;
+  $('print').disabled = true; $('cancel').disabled = false;
+  $('progress').hidden = false; $('progress').value = 0;
+  try {
+    const r = rasterize();
+    const job = buildJob(r);
+    log(`Printing ${r.widthBytes * 8}×${r.height} dots, ${job.length} bytes, "${$('proto').value}", ` +
+        `chunk ${$('chunk').value}, delay ${$('delay').value} ms`);
+    const t0 = performance.now();
+    await send(job, true);
+    log(`Sent in ${((performance.now() - t0) / 1000).toFixed(1)} s.`);
+  } catch (e) {
+    log(`Print failed: ${e.message}`);
+  } finally {
+    busy = false;
+    $('print').disabled = !writeChar; $('cancel').disabled = true;
+    $('progress').hidden = true;
+  }
+}
+
+// ---------- UI wiring ----------
+const guard = fn => async () => { try { await fn(); } catch (e) { log(`Error: ${e.message}`); } };
+
+if (!navigator.bluetooth) {
+  $('unsupported').hidden = false;
+  $('connect').disabled = true;
+  log('navigator.bluetooth is not available in this browser/context.');
+}
+$('connect').onclick = guard(connect);
+$('disconnect').onclick = () => device?.gatt?.disconnect();
+$('print').onclick = print;
+$('cancel').onclick = () => { cancelled = true; };
+$('query').onclick = guard(async () => {
+  for (const [name, cmd] of [['battery', [0x1f, 0x11, 0x08]], ['firmware', [0x1f, 0x11, 0x07]], ['paper', [0x1f, 0x11, 0x11]]]) {
+    log(`→ ${name}: ${hex(new Uint8Array(cmd))}`);
+    await writeChunk(new Uint8Array(cmd));
+    await sleep(300);
+  }
+});
+$('usePattern').onclick = () => { source = null; $('file').value = ''; rasterize(); };
+$('file').onchange = async () => {
+  const f = $('file').files[0];
+  if (!f) return;
+  const img = new Image();
+  img.src = URL.createObjectURL(f);
+  try { await img.decode(); source = img; rasterize(); log(`Loaded ${f.name} (${img.naturalWidth}×${img.naturalHeight})`); }
+  catch { log('Could not read that image.'); }
+};
+for (const id of ['width', 'mode']) $(id).onchange = rasterize;
+$('copyLog').onclick = () => navigator.clipboard?.writeText($('log').textContent);
+$('clearLog').onclick = () => { $('log').textContent = ''; };
+rasterize();
+</script>
+</body>
+</html>
