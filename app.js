@@ -70,16 +70,18 @@ function select(it) {
 
 // ---------- drawing ----------
 const cv = $('page'), ctx = cv.getContext('2d');
-let unit = 1; // page dots per CSS pixel
+const RULER = 24; // CSS px, ruler strip along the top and left of the page
+let unit = 1;  // page dots per CSS pixel
+let dpr = 1;
 
 function layout() {
   const st = $('stage'), pad = 28;
-  const availW = st.clientWidth - pad, availH = st.clientHeight - pad;
+  const availW = st.clientWidth - pad - RULER, availH = st.clientHeight - pad - RULER;
   const k = Math.min(availW / pageW(), availH / PAGE_H);
   const cssW = Math.max(50, Math.floor(pageW() * k)), cssH = Math.max(50, Math.floor(PAGE_H * k));
-  const dpr = Math.min(2, window.devicePixelRatio || 1);
-  cv.style.width = cssW + 'px'; cv.style.height = cssH + 'px';
-  cv.width = Math.round(cssW * dpr); cv.height = Math.round(cssH * dpr);
+  dpr = Math.min(2, window.devicePixelRatio || 1);
+  cv.style.width = cssW + RULER + 'px'; cv.style.height = cssH + RULER + 'px';
+  cv.width = Math.round((cssW + RULER) * dpr); cv.height = Math.round((cssH + RULER) * dpr);
   unit = pageW() / cssW;
   draw();
 }
@@ -100,6 +102,47 @@ function drawItems(g, list) {
   }
 }
 
+// half-extents of the selected design's upright bounding box, in dots
+const boundsOf = it => {
+  const hw = itemW(it) / 2, hh = itemH(it) / 2, c = Math.abs(Math.cos(it.rot)), s = Math.abs(Math.sin(it.rot));
+  return { ex: hw * c + hh * s, ey: hw * s + hh * c };
+};
+
+// Centimetre rulers; the selected design's extent is marked on both.
+function drawRulers() {
+  const g = ctx, R = RULER, mm = DPMM / unit; // CSS px per millimetre
+  const W = cv.width / dpr, H = cv.height / dpr;
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  g.clearRect(0, 0, W, H);
+  g.fillStyle = '#2a2d35';
+  g.fillRect(0, 0, W, R); g.fillRect(0, 0, R, H);
+  if (sel) {
+    const { ex, ey } = boundsOf(sel);
+    g.fillStyle = '#3b82f688';
+    g.fillRect(R + (sel.x - ex) / unit, 0, 2 * ex / unit, R);
+    g.fillRect(0, R + (sel.y - ey) / unit, R, 2 * ey / unit);
+    g.fillStyle = '#2a2d35'; g.fillRect(0, 0, R, R);
+  }
+  const minor = mm >= 3 ? 1 : mm * 5 >= 3 ? 5 : 10;
+  const every = mm * 10 >= 20 ? 1 : mm * 10 >= 10 ? 2 : 5; // label every n cm
+  g.strokeStyle = '#8b8fa0'; g.fillStyle = '#d5d8e2'; g.lineWidth = 1;
+  g.font = '10px system-ui, sans-serif'; g.textBaseline = 'alphabetic';
+  g.beginPath();
+  const tick = m => R * (m % 10 === 0 ? 0.55 : m % 5 === 0 ? 0.36 : 0.2);
+  for (let m = 0; m <= pageW() / DPMM; m += minor) {
+    const x = Math.round(R + m * mm) + 0.5;
+    g.moveTo(x, R); g.lineTo(x, R - tick(m));
+    if (m && m % 10 === 0 && (m / 10) % every === 0) g.fillText(String(m / 10), x + 2, 10);
+  }
+  for (let m = 0; m <= PAGE_H / DPMM; m += minor) {
+    const y = Math.round(R + m * mm) + 0.5;
+    g.moveTo(R, y); g.lineTo(R - tick(m), y);
+    if (m && m % 10 === 0 && (m / 10) % every === 0) g.fillText(String(m / 10), 2, y - 2);
+  }
+  g.stroke();
+  g.fillStyle = '#8b8fa0'; g.fillText('cm', 4, 15);
+}
+
 const HANDLE_GAP = 34; // CSS px between the box and the rotate handle
 
 let drawQueued = false;
@@ -108,12 +151,16 @@ function draw() {
   drawQueued = true;
   requestAnimationFrame(() => {
     drawQueued = false;
-    const v = cv.width / pageW();
-    ctx.setTransform(v, 0, 0, v, 0, 0);
+    drawRulers();
+    const v = dpr / unit;
+    ctx.setTransform(v, 0, 0, v, RULER * dpr, RULER * dpr);
     ctx.fillStyle = '#fff';
     ctx.fillRect(0, 0, pageW(), PAGE_H);
     ctx.imageSmoothingQuality = 'high';
+    ctx.save();
+    ctx.beginPath(); ctx.rect(0, 0, pageW(), PAGE_H); ctx.clip(); // designs hanging off the page are cut, as in print
     drawItems(ctx, items);
+    ctx.restore();
     if (!sel) return;
     const hw = itemW(sel) / 2, hh = itemH(sel) / 2;
     ctx.save();
@@ -132,13 +179,29 @@ function draw() {
     for (const [sx, sy] of [[-1, -1], [1, -1], [1, 1], [-1, 1]]) dot(sx * hw, sy * hh, '#fff');
     dot(0, -hh - HANDLE_GAP * unit, '#3b82f6');
     ctx.restore();
+
+    // floating size label, upright, under the design (above it when there is no room)
+    const text = `${(hw * 2 / DPMM / 10).toFixed(1)} × ${(hh * 2 / DPMM / 10).toFixed(1)} cm`;
+    const { ey } = boundsOf(sel), fs = 13 * unit, gap = 24 * unit;
+    ctx.font = `600 ${fs}px system-ui, sans-serif`;
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    const tw = ctx.measureText(text).width + 14 * unit, th = fs * 1.7;
+    let ly = sel.y + ey + gap;
+    if (ly + th / 2 > PAGE_H) ly = sel.y - ey - gap - (Math.abs(Math.sin(sel.rot)) < 0.5 && Math.cos(sel.rot) > 0 ? HANDLE_GAP * unit : 0);
+    ly = Math.max(th / 2, Math.min(PAGE_H - th / 2, ly));
+    const lx = Math.max(tw / 2, Math.min(pageW() - tw / 2, sel.x));
+    ctx.fillStyle = '#1d4ed8';
+    ctx.fillRect(lx - tw / 2, ly - th / 2, tw, th);
+    ctx.fillStyle = '#fff';
+    ctx.fillText(text, lx, ly + fs * 0.05);
+    ctx.textAlign = 'start'; ctx.textBaseline = 'alphabetic';
   });
 }
 
 // ---------- pointer interaction ----------
 const toPage = e => {
   const r = cv.getBoundingClientRect();
-  return { x: (e.clientX - r.left) / r.width * pageW(), y: (e.clientY - r.top) / r.height * PAGE_H };
+  return { x: (e.clientX - r.left - RULER) * unit, y: (e.clientY - r.top - RULER) * unit };
 };
 const toLocal = (it, p) => {
   const dx = p.x - it.x, dy = p.y - it.y, c = Math.cos(-it.rot), s = Math.sin(-it.rot);
